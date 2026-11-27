@@ -12,6 +12,7 @@ strings with a timezone, for example 2026-11-19T09:00:00Z.
 
 from __future__ import annotations
 
+import copy
 from datetime import datetime
 
 DEFAULT_START = 1
@@ -57,6 +58,9 @@ def parse_frame(frame: str) -> dict:
         raise ValueError("frame must contain a sequence, a time and a message")
 
     seq_text, time_text, message = parts
+    if not seq_text.isdigit() or int(seq_text) < DEFAULT_START:
+        raise ValueError("sequence must be a positive integer")
+
     parsed_time = _parse_time(time_text)
     if not message.strip():
         raise ValueError("message must not be empty")
@@ -71,19 +75,49 @@ def check_cert_chain(chain: list[dict], roots: list[dict]) -> list[str]:
     if not roots:
         return ["no trusted roots configured"]
 
+    trusted: dict[str, dict] = {}
+    for root in roots:
+        if isinstance(root, dict) and root.get("subject"):
+            trusted[root["subject"]] = root
+
     problems: list[str] = []
     for position, cert in enumerate(chain):
         if not isinstance(cert, dict):
             problems.append(f"certificate {position} is not a mapping")
             continue
-        if not cert.get("subject") or not cert.get("issuer"):
+
+        subject = cert.get("subject")
+        issuer = cert.get("issuer")
+        if not subject or not issuer:
             problems.append(f"certificate {position} has no subject or issuer")
             continue
+
         if position + 1 < len(chain):
             parent = chain[position + 1]
-            if not isinstance(parent, dict) or parent.get("subject") != cert["issuer"]:
-                problems.append("certificate chain is not contiguous")
+            if not isinstance(parent, dict) or parent.get("subject") != issuer:
+                problems.append(
+                    f"certificate {position} is not issued by the next certificate"
+                )
+        elif subject in trusted:
+            # The chain includes the trust anchor itself; a root must be
+            # self-issued (subject == issuer).
+            if issuer != subject:
+                problems.append("trusted root certificate is not self issued")
+        elif issuer not in trusted:
+            problems.append("certificate chain does not anchor at a trusted root")
+
     return problems
+
+
+def _hostname_names(cert: dict) -> list[str]:
+    """Collect the names a certificate is allowed to represent."""
+    names = [str(name) for name in (cert.get("san") or [])]
+    subject = cert.get("subject") or ""
+    if subject.upper().startswith("CN="):
+        common_name = subject[3:].strip()
+        if common_name and common_name not in names:
+            names.append(common_name)
+    return names
 
 
 def check_hostname(cert: dict, host: str) -> bool:
@@ -91,42 +125,84 @@ def check_hostname(cert: dict, host: str) -> bool:
     if not cert or not host:
         return False
 
-    names = cert.get("san") or []
-    if not names:
-        subject = cert.get("subject") or ""
-        if subject.upper().startswith("CN="):
-            names = [subject[3:]]
-    return bool(names)
+    target = str(host).strip().lower().rstrip(".")
+    if not target:
+        return False
+
+    for name in _hostname_names(cert):
+        candidate = name.strip().lower().rstrip(".")
+        if not candidate:
+            continue
+        if candidate == target:
+            return True
+        if candidate.startswith("*."):
+            # A wildcard only matches the left-most label and exactly one
+            # level: *.example.com matches log.example.com but not
+            # a.b.example.com or example.com.
+            suffix = candidate[1:]
+            if target.endswith(suffix):
+                label = target[: -len(suffix)]
+                if label and "." not in label:
+                    return True
+    return False
 
 
 def check_cert_times(cert: dict, now) -> bool:
-    """Return whether a certificate is valid at the supplied time."""
+    """Return whether a certificate is valid at the supplied time.
+
+    The validity interval is inclusive: moments equal to not_before or
+    not_after are treated as valid.
+    """
     if not cert or now is None:
         return False
 
-    before = cert.get("not_before")
-    after = cert.get("not_after")
-    return before is not None and after is not None
+    try:
+        before = _parse_time(cert.get("not_before"))
+        after = _parse_time(cert.get("not_after"))
+        current = _parse_time(now)
+    except (TypeError, ValueError):
+        return False
+
+    return before <= current <= after
 
 
 def check_ciphersuite(suite: str, policy) -> bool:
     """Return whether a ciphersuite is covered by the policy."""
-    allowed = _policy_allowed(policy)
-    return bool(allowed) and bool(suite)
+    if not isinstance(suite, str) or not suite.strip():
+        return False
+    return suite in _policy_allowed(policy)
 
 
 def check_sequence(state: dict, seq: int) -> bool:
-    """Accept the next sequence number and update the connection state."""
-    last = state.get("last", 0)
-    if seq < last:
+    """Accept the next sequence number and update the connection state.
+
+    Sequence numbers begin at 1 and must be exactly one greater than the
+    last accepted number.  Rejected numbers do not advance the state, so a
+    duplicate (or a gap) can never be delivered twice.
+    """
+    if not isinstance(seq, int) or isinstance(seq, bool) or seq < DEFAULT_START:
         return False
+
+    last = state.get("last", 0)
+    if seq != last + 1:
+        return False
+
     state["last"] = seq
     return True
 
 
 def resume_point(state: dict, acked: int) -> int:
-    """Return the first sequence number to send after a reconnect."""
-    return int(state.get("start", DEFAULT_START))
+    """Return the first sequence number to send after a reconnect.
+
+    Sending resumes just after the last acknowledged sequence number, but
+    never before the connection's configured starting sequence.
+    """
+    start = int(state.get("start", DEFAULT_START))
+    try:
+        next_sequence = int(acked) + 1
+    except (TypeError, ValueError):
+        return start
+    return max(start, next_sequence)
 
 
 def _validate_config(config: dict) -> list[str]:
@@ -138,6 +214,8 @@ def _validate_config(config: dict) -> list[str]:
     for key in ("connections", "policy", "now"):
         if not config.get(key):
             problems.append(f"config is missing {key}")
+    if not config.get("roots"):
+        problems.append("config is missing roots")
     return problems
 
 
@@ -166,6 +244,11 @@ def send_batch(frames: list, state: dict, config: dict) -> dict:
     carries host, chain and ciphersuite.  Frames may be wire strings or parsed
     frame mappings.  The return value records the frames sent on each
     connection together with the errors seen on that connection.
+
+    Every connection is verified independently and gets its own copy of the
+    sequence state, so activity on one connection cannot advance or replay
+    another connection's sequence.  A connection that fails verification
+    transmits no frames at all.
     """
     config_errors = _validate_config(config)
     if config_errors:
@@ -178,6 +261,18 @@ def send_batch(frames: list, state: dict, config: dict) -> dict:
 
     for connection in config.get("connections", []):
         problems = _connection_errors(connection, roots, policy, now)
+        if problems:
+            results.append(
+                {
+                    "host": connection.get("host", ""),
+                    "sent": [],
+                    "last": state.get("last", 0),
+                    "errors": problems,
+                }
+            )
+            continue
+
+        connection_state = copy.deepcopy(state)
         sent: list[int] = []
         for frame in frames:
             try:
@@ -187,7 +282,7 @@ def send_batch(frames: list, state: dict, config: dict) -> dict:
                 continue
 
             seq = parsed.get("seq")
-            if not check_sequence(state, seq):
+            if not check_sequence(connection_state, seq):
                 problems.append(f"frame {seq} was rejected by the sequence check")
                 continue
             sent.append(seq)
@@ -196,7 +291,7 @@ def send_batch(frames: list, state: dict, config: dict) -> dict:
             {
                 "host": connection.get("host", ""),
                 "sent": sent,
-                "last": state.get("last", 0),
+                "last": connection_state.get("last", 0),
                 "errors": problems,
             }
         )
